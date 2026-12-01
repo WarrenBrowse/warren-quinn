@@ -260,6 +260,11 @@ impl UdpSocketState {
         match send(self, socket.0, transmit) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+            // ENOBUFS: the local queue below the socket is full and dropped the
+            // datagram. Reported as WouldBlock so the caller keeps the transmit
+            // and retries, instead of the connection counting a local drop as
+            // path loss (which can also read as an MTU black hole).
+            Err(e) if is_local_queue_full(&e) => Err(io::ErrorKind::WouldBlock.into()),
             // - EMSGSIZE is expected for MTU probes. Future work might be able to avoid
             //   these by automatically clamping the MTUD upper bound to the interface MTU.
             Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => Ok(()),
@@ -1445,10 +1450,28 @@ fn retry_if_interrupted(mut f: impl FnMut() -> isize) -> io::Result<isize> {
     }
 }
 
+/// Whether a send failed because the host's own queue below the socket is full
+fn is_local_queue_full(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ENOBUFS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{net::UdpSocket, sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn a_full_local_queue_is_backpressure_and_a_too_large_probe_is_not() {
+        assert!(is_local_queue_full(&io::Error::from_raw_os_error(
+            libc::ENOBUFS
+        )));
+        assert!(!is_local_queue_full(&io::Error::from_raw_os_error(
+            libc::EMSGSIZE
+        )));
+        assert!(!is_local_queue_full(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+    }
 
     #[test]
     fn recv_single_after_truncation_returns_would_block_instead_of_spin() {
