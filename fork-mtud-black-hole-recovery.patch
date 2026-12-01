@@ -1,0 +1,605 @@
+diff --git a/quinn-proto/src/config/transport.rs b/quinn-proto/src/config/transport.rs
+index c90801b0..746eda51 100644
+--- a/quinn-proto/src/config/transport.rs
++++ b/quinn-proto/src/config/transport.rs
+@@ -814,6 +814,7 @@ pub struct MtuDiscoveryConfig {
+     pub(crate) upper_bound: u16,
+     pub(crate) minimum_change: u16,
+     pub(crate) black_hole_cooldown: Duration,
++    pub(crate) black_hole_recovery: bool,
+ }
+ 
+ impl MtuDiscoveryConfig {
+@@ -849,6 +850,23 @@ impl MtuDiscoveryConfig {
+         self
+     }
+ 
++    /// Whether, after a black hole was detected, MTU discovery searches again
++    /// on a backoff until it finds the MTU the path had before, instead of
++    /// waiting the full `interval` once a search ends short of it.
++    ///
++    /// The first search after a verdict runs `black_hole_cooldown` later, as
++    /// without this. While it, and every later one, ends more than
++    /// `minimum_change` below the previous MTU (settled low, or ended early
++    /// because ordinary packets were lost too), the next one waits twice as
++    /// long as the last, up to `interval`; a search at that cap that still
++    /// falls short takes the current MTU as the path's. A verdict within
++    /// `interval` of a recovery waits at most four cooldowns. Defaults to
++    /// false.
++    pub fn black_hole_recovery(&mut self, value: bool) -> &mut Self {
++        self.black_hole_recovery = value;
++        self
++    }
++
+     /// Specifies the minimum MTU change to stop the MTU discovery phase.
+     /// Defaults to 20.
+     pub fn minimum_change(&mut self, value: u16) -> &mut Self {
+@@ -864,6 +882,7 @@ impl Default for MtuDiscoveryConfig {
+             upper_bound: 1452,
+             black_hole_cooldown: Duration::from_secs(60),
+             minimum_change: 20,
++            black_hole_recovery: false,
+         }
+     }
+ }
+diff --git a/quinn-proto/src/connection/mtud.rs b/quinn-proto/src/connection/mtud.rs
+index 54ef3dcb..ad38705a 100644
+--- a/quinn-proto/src/connection/mtud.rs
++++ b/quinn-proto/src/connection/mtud.rs
+@@ -1,4 +1,4 @@
+-use crate::{Instant, MAX_UDP_PAYLOAD, MtuDiscoveryConfig, packet::SpaceId};
++use crate::{Duration, Instant, MAX_UDP_PAYLOAD, MtuDiscoveryConfig, packet::SpaceId};
+ use std::cmp;
+ use tracing::trace;
+ 
+@@ -121,6 +121,12 @@ impl MtuDiscovery {
+         }
+     }
+ 
++    /// The MTU a black-hole recovery is searching for, if one is under way
++    #[cfg(test)]
++    pub(super) fn recovering_to(&self) -> Option<u16> {
++        self.state.as_ref().and_then(|state| state.recovering_to)
++    }
++
+     /// Returns the packet number of the in-flight MTU probe, if any
+     pub(crate) fn in_flight_mtu_probe(&self) -> Option<u64> {
+         match &self.state {
+@@ -141,7 +147,7 @@ impl MtuDiscovery {
+     /// about whether the size fits. See [`EnabledMtuDiscovery::on_probe_lost`].
+     pub(crate) fn on_probe_lost(&mut self, path_lossy: bool, now: Instant) {
+         if let Some(state) = &mut self.state {
+-            state.on_probe_lost(path_lossy, now);
++            state.on_probe_lost(path_lossy, now, self.current_mtu);
+         }
+     }
+ 
+@@ -163,10 +169,11 @@ impl MtuDiscovery {
+             return false;
+         }
+ 
++        let previous_mtu = self.current_mtu;
+         self.current_mtu = self.black_hole_detector.min_mtu;
+ 
+         if let Some(state) = &mut self.state {
+-            state.on_black_hole_detected(now);
++            state.on_black_hole_detected(now, previous_mtu);
+         }
+ 
+         true
+@@ -179,6 +186,25 @@ struct EnabledMtuDiscovery {
+     phase: Phase,
+     peer_max_udp_payload_size: u16,
+     config: MtuDiscoveryConfig,
++    /// The MTU the path carried before the last black-hole verdict, while
++    /// the searches since have not found it again (only with
++    /// [`MtuDiscoveryConfig::black_hole_recovery`])
++    ///
++    /// A verdict is also what a queue that drops large packets during a
++    /// transient squeeze produces on a healthy path, and a search run while
++    /// the squeeze lasts settles low or ends on loss. Until this MTU is found
++    /// again, the next search comes after [`Self::recovery_backoff`] instead
++    /// of the full `interval`.
++    recovering_to: Option<u16>,
++    /// Delay before the next search while [`Self::recovering_to`] is set:
++    /// starts at `black_hole_cooldown` and doubles after each search that
++    /// ends short of the target, up to `interval`
++    recovery_backoff: Duration,
++    /// The wait that led to the search in progress, to tell a search run at
++    /// the capped backoff
++    last_wait: Duration,
++    /// When a search last found [`Self::recovering_to`] again
++    recovered_at: Option<Instant>,
+ }
+ 
+ impl EnabledMtuDiscovery {
+@@ -186,10 +212,59 @@ impl EnabledMtuDiscovery {
+         Self {
+             phase: Phase::Initial,
+             peer_max_udp_payload_size: MAX_UDP_PAYLOAD,
++            recovery_backoff: config.black_hole_cooldown,
++            last_wait: config.black_hole_cooldown,
++            recovering_to: None,
++            recovered_at: None,
+             config,
+         }
+     }
+ 
++    /// Waits the current backoff, at most `cap`, and doubles it within `cap`
++    fn backoff_step(&mut self, now: Instant, cap: Duration) -> Instant {
++        let wait = self.recovery_backoff.min(cap);
++        self.recovery_backoff = self.recovery_backoff.saturating_mul(2).min(cap);
++        self.last_wait = wait;
++        now + wait
++    }
++
++    /// The longest a verdict soon after a recovery holds the floor: four
++    /// cooldowns. A verdict that follows a recovery is either a link that
++    /// flaps or someone provoking it; a backoff up to the full `interval` would
++    /// let a fraction of a second of dropping per `interval` keep the path at
++    /// the floor, where four cooldowns make that cost a squeeze every few
++    /// cooldowns, while still spacing out the queue drops of a flapping link.
++    fn repeat_cap(&self) -> Duration {
++        self.config
++            .black_hole_cooldown
++            .saturating_mul(4)
++            .min(self.config.interval)
++    }
++
++    /// When the next search starts, once the current one ended at `current_mtu`
++    fn next_activation(&mut self, now: Instant, current_mtu: u16) -> Instant {
++        let Some(target) = self.recovering_to else {
++            return now + self.config.interval;
++        };
++        // Found again: a search from the floor walks a different binary search
++        // than the one that found the target, and can stop within
++        // `minimum_change` of it.
++        if current_mtu.saturating_add(self.config.minimum_change) > target {
++            self.recovering_to = None;
++            self.recovered_at = Some(now);
++            return now + self.config.interval;
++        }
++        if self.last_wait >= self.config.interval {
++            // Short of the target after a search run at the capped backoff: the
++            // path really carries less now. Take its MTU as the baseline, so a
++            // later verdict starts again from the cooldown.
++            self.recovering_to = None;
++            return now + self.config.interval;
++        }
++        let cap = self.config.interval;
++        self.backoff_step(now, cap)
++    }
++
+     /// Returns the amount of bytes that should be sent as an MTU probe, if any
+     fn poll_transmit(&mut self, now: Instant, current_mtu: u16, next_pn: u64) -> Option<u16> {
+         if let Phase::Initial = &self.phase {
+@@ -237,7 +312,7 @@ impl EnabledMtuDiscovery {
+                 state.last_probed_mtu = probe_udp_payload_size;
+                 return Some(probe_udp_payload_size);
+             } else {
+-                let next_mtud_activation = now + self.config.interval;
++                let next_mtud_activation = self.next_activation(now, current_mtu);
+                 self.phase = Phase::Complete(next_mtud_activation);
+                 return None;
+             }
+@@ -276,11 +351,12 @@ impl EnabledMtuDiscovery {
+     /// be retried at the next activation. Ending it rather than re-probing is
+     /// the point: on a link that stays congested, retrying inside the round is
+     /// the probe storm this avoids.
+-    fn on_probe_lost(&mut self, path_lossy: bool, now: Instant) {
++    fn on_probe_lost(&mut self, path_lossy: bool, now: Instant, current_mtu: u16) {
+         // We might no longer be searching, e.g. if a black hole was detected
+         if let Phase::Searching(state) = &mut self.phase {
+             if path_lossy {
+-                self.phase = Phase::Complete(now + self.config.interval);
++                let next_mtud_activation = self.next_activation(now, current_mtu);
++                self.phase = Phase::Complete(next_mtud_activation);
+                 return;
+             }
+             state.in_flight_probe = None;
+@@ -289,9 +365,29 @@ impl EnabledMtuDiscovery {
+     }
+ 
+     /// Called when a black hole is detected
+-    fn on_black_hole_detected(&mut self, now: Instant) {
++    fn on_black_hole_detected(&mut self, now: Instant, previous_mtu: u16) {
+         // Stop searching, if applicable, and reset the timer
+-        let next_mtud_activation = now + self.config.black_hole_cooldown;
++        if !self.config.black_hole_recovery {
++            self.phase = Phase::Complete(now + self.config.black_hole_cooldown);
++            return;
++        }
++        let repeat = self.recovering_to.is_some()
++            || self
++                .recovered_at
++                .is_some_and(|at| now.saturating_duration_since(at) < self.config.interval);
++        self.recovering_to = Some(
++            self.recovering_to
++                .map_or(previous_mtu, |t| t.max(previous_mtu)),
++        );
++        let next_mtud_activation = if repeat {
++            // Verdicts in a row space their searches out, within the repeat cap.
++            let cap = self.repeat_cap();
++            self.backoff_step(now, cap)
++        } else {
++            self.recovery_backoff = self.config.black_hole_cooldown;
++            self.last_wait = self.config.black_hole_cooldown;
++            now + self.config.black_hole_cooldown
++        };
+         self.phase = Phase::Complete(next_mtud_activation);
+     }
+ }
+@@ -574,6 +670,17 @@ mod tests {
+         mtud: &mut MtuDiscovery,
+         now: Instant,
+         link_payload_size_limit: u16,
++    ) -> Vec<u16> {
++        drive(mtud, now, link_payload_size_limit, false)
++    }
++
++    /// Drives mtud until it reaches `Phase::Completed`, reporting every lost
++    /// probe with `path_lossy`: whether ordinary packets were lost with it
++    fn drive(
++        mtud: &mut MtuDiscovery,
++        now: Instant,
++        link_payload_size_limit: u16,
++        path_lossy: bool,
+     ) -> Vec<u16> {
+         let mut probed_sizes = Vec::new();
+         for probe_pn in 1..100 {
+@@ -591,7 +698,7 @@ mod tests {
+             if probe_size <= link_payload_size_limit {
+                 mtud.on_acked(SpaceId::Data, probe_pn, probe_size);
+             } else {
+-                mtud.on_probe_lost(false, now);
++                mtud.on_probe_lost(path_lossy, now);
+             }
+         }
+         probed_sizes
+@@ -790,6 +897,291 @@ mod tests {
+         }
+     }
+ 
++    /// The engine's settings: 2 s cooldown, 60 s interval, recovery on.
++    fn recovery_config() -> MtuDiscoveryConfig {
++        let mut config = MtuDiscoveryConfig::default();
++        config
++            .black_hole_cooldown(Duration::from_secs(2))
++            .interval(Duration::from_secs(60))
++            .black_hole_recovery(true);
++        config
++    }
++
++    /// A path searched from 1280 under `config`, on a link carrying `limit`.
++    fn searched_path_with(now: Instant, config: MtuDiscoveryConfig, limit: u16) -> MtuDiscovery {
++        let mut mtud = MtuDiscovery::new(1_280, 1_200, None, config);
++        drive_to_completion(&mut mtud, now, limit);
++        mtud
++    }
++
++    /// A path searched up to 1452 under a 2 s cooldown and a 60 s interval.
++    fn searched_path(now: Instant) -> MtuDiscovery {
++        let mtud = searched_path_with(now, recovery_config(), 1_452);
++        assert_eq!(mtud.current_mtu, 1_452);
++        mtud
++    }
++
++    /// Four separate bursts of full-size packets: a black-hole verdict.
++    fn verdict(mtud: &mut MtuDiscovery, now: Instant, first_pn: u64) {
++        for i in 0..4 {
++            mtud.on_non_probe_lost(first_pn + i * 2, 1_400);
++        }
++        assert!(mtud.black_hole_detected(now));
++        assert_eq!(mtud.current_mtu, 1_200);
++    }
++
++    fn next_activation(mtud: &MtuDiscovery) -> Instant {
++        match mtud.state.as_ref().unwrap().phase {
++            Phase::Complete(at) => at,
++            ref other => panic!("not waiting for a search: {other:?}"),
++        }
++    }
++
++    /// The gaps between the searches run after a verdict on a path that
++    /// carries at most `limit`, starting `searches` of them in a row.
++    fn gaps_after_verdict(limit: u16, searches: usize) -> Vec<u64> {
++        let mut now = Instant::now();
++        let mut mtud = searched_path(now);
++        verdict(&mut mtud, now, 1_000);
++        let mut gaps = vec![(next_activation(&mtud) - now).as_secs()];
++        for _ in 0..searches {
++            now = next_activation(&mtud);
++            drive_to_completion(&mut mtud, now, limit);
++            gaps.push((next_activation(&mtud) - now).as_secs());
++        }
++        gaps
++    }
++
++    #[test]
++    fn searches_that_settle_below_the_mtu_lost_to_a_verdict_are_retried_on_a_doubling_backoff() {
++        // A squeeze that drops what exceeds 1250 bytes outlives the cooldown:
++        // every search settles near 1250, short of the 1452 the path carried.
++        assert_eq!(gaps_after_verdict(1_250, 7), [2, 2, 4, 8, 16, 32, 60, 60]);
++    }
++
++    #[test]
++    fn the_backoff_ends_as_soon_as_a_search_finds_the_previous_mtu_again() {
++        let mut now = Instant::now();
++        let mut mtud = searched_path(now);
++        verdict(&mut mtud, now, 1_000);
++        now = next_activation(&mtud);
++        drive_to_completion(&mut mtud, now, 1_250);
++        now = next_activation(&mtud);
++        drive_to_completion(&mut mtud, now, 1_452);
++        assert_eq!(mtud.current_mtu, 1_452, "the squeeze is over");
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(60));
++
++        // A verdict long after that starts the backoff from the cooldown again.
++        now += Duration::from_secs(3_600);
++        verdict(&mut mtud, now, 2_000);
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(2));
++        now = next_activation(&mtud);
++        drive_to_completion(&mut mtud, now, 1_250);
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(2));
++    }
++
++    #[test]
++    fn a_search_ended_by_ordinary_loss_after_a_verdict_is_retried_on_the_backoff() {
++        let mut now = Instant::now();
++        let mut mtud = searched_path(now);
++        verdict(&mut mtud, now, 1_000);
++        now = next_activation(&mtud);
++        assert!(mtud.poll_transmit(now, 3_000).is_some(), "a probe goes out");
++        mtud.on_probe_lost(true, now);
++        assert_eq!(
++            next_activation(&mtud) - now,
++            Duration::from_secs(2),
++            "not the 60 s interval"
++        );
++    }
++
++    #[test]
++    fn a_path_that_never_declares_a_black_hole_searches_at_the_interval_as_before() {
++        let mut now = Instant::now();
++        let mut mtud = searched_path(now);
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(60));
++        now = next_activation(&mtud);
++        assert!(
++            mtud.poll_transmit(now, 3_000).is_none(),
++            "already at the bound"
++        );
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(60));
++
++        // A search ended by ordinary loss waits the interval too.
++        let mut fresh = MtuDiscovery::new(1_280, 1_200, None, recovery_config());
++        let start = Instant::now();
++        assert!(fresh.poll_transmit(start, 1).is_some());
++        fresh.on_probe_lost(true, start);
++        assert_eq!(next_activation(&fresh) - start, Duration::from_secs(60));
++    }
++
++    #[test]
++    fn a_really_reduced_path_is_found_and_then_searched_no_more_often_than_the_interval() {
++        // The path really dropped to 1300: every search finds 1300 (short of
++        // 1452), the backoff climbs to the interval and stays there.
++        let gaps = gaps_after_verdict(1_300, 10);
++        assert_eq!(gaps[..7], [2, 2, 4, 8, 16, 32, 60]);
++        assert!(gaps[7..].iter().all(|&g| g == 60), "{gaps:?}");
++    }
++
++    #[test]
++    fn verdicts_in_a_row_keep_spacing_their_searches_out() {
++        let mut now = Instant::now();
++        let mut mtud = searched_path(now);
++        verdict(&mut mtud, now, 1_000);
++        // A verdict soon after a recovery waits at most four cooldowns: 8 s.
++        for (round, expected) in [2u64, 4, 8, 8, 8].into_iter().enumerate() {
++            now = next_activation(&mtud);
++            // The search finds the full MTU again, and a verdict follows at
++            // once: a squeeze that comes and goes.
++            drive_to_completion(&mut mtud, now, 1_452);
++            verdict(&mut mtud, now, 10_000 * (round as u64 + 1));
++            assert_eq!(
++                (next_activation(&mtud) - now).as_secs(),
++                expected,
++                "round {round}"
++            );
++        }
++    }
++
++    #[test]
++    fn without_black_hole_recovery_a_search_short_of_the_previous_mtu_waits_the_interval() {
++        // The knob's default keeps the fork.17 behaviour.
++        let mut config = recovery_config();
++        config.black_hole_recovery(false);
++        let mut now = Instant::now();
++        let mut mtud = searched_path_with(now, config, 1_452);
++        verdict(&mut mtud, now, 1_000);
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(2));
++        now = next_activation(&mtud);
++        drive_to_completion(&mut mtud, now, 1_250);
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(60));
++        now = next_activation(&mtud);
++        assert!(mtud.poll_transmit(now, 3_000).is_some());
++        mtud.on_probe_lost(true, now);
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(60));
++    }
++
++    #[test]
++    fn a_search_from_the_floor_that_stops_within_minimum_change_of_the_previous_mtu_has_found_it() {
++        // A link carrying 1444: the search from 1280 and the search from the
++        // 1200 floor walk different binary searches and stop at different
++        // sizes, both within `minimum_change` of the real limit.
++        let mut now = Instant::now();
++        let mut mtud = searched_path_with(now, recovery_config(), 1_444);
++        let before = mtud.current_mtu;
++        verdict(&mut mtud, now, 1_000);
++        now = next_activation(&mtud);
++        drive_to_completion(&mut mtud, now, 1_444);
++        let after = mtud.current_mtu;
++        assert!(
++            after < before && before - after < 20,
++            "the two searches must land on different sizes within 20 bytes: \
++             {before} then {after}"
++        );
++        assert_eq!(
++            next_activation(&mtud) - now,
++            Duration::from_secs(60),
++            "found again: no more backoff"
++        );
++        assert_eq!(mtud.state.as_ref().unwrap().recovering_to, None);
++    }
++
++    #[test]
++    fn a_search_at_the_capped_backoff_that_falls_short_takes_the_path_mtu_as_the_new_baseline() {
++        // The path really dropped to 1300. Once a search run at the capped
++        // backoff still finds 1300, 1300 is the path's MTU: a later verdict is
++        // a first verdict again, and its search finds 1300 after the cooldown.
++        let mut now = Instant::now();
++        let mut mtud = searched_path(now);
++        verdict(&mut mtud, now, 1_000);
++        let mut gaps = Vec::new();
++        for _ in 0..8 {
++            now = next_activation(&mtud);
++            drive_to_completion(&mut mtud, now, 1_300);
++            gaps.push((next_activation(&mtud) - now).as_secs());
++        }
++        assert_eq!(gaps, [2, 4, 8, 16, 32, 60, 60, 60]);
++        assert_eq!(mtud.state.as_ref().unwrap().recovering_to, None);
++
++        verdict(&mut mtud, now, 5_000);
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(2));
++        now = next_activation(&mtud);
++        drive_to_completion(&mut mtud, now, 1_300);
++        assert!(mtud.current_mtu + 20 > 1_300, "{}", mtud.current_mtu);
++        assert_eq!(
++            next_activation(&mtud) - now,
++            Duration::from_secs(60),
++            "recovered after one cooldown"
++        );
++    }
++
++    #[test]
++    fn the_backoff_saturates_instead_of_overflowing() {
++        let mut config = recovery_config();
++        config.interval(Duration::MAX);
++        let mut mtud = MtuDiscovery::new(1_280, 1_200, None, config);
++        let state = mtud.state.as_mut().unwrap();
++        state.recovery_backoff = Duration::MAX;
++        let now = Instant::now();
++        assert_eq!(
++            state.backoff_step(now, Duration::from_secs(8)),
++            now + Duration::from_secs(8)
++        );
++        assert_eq!(state.recovery_backoff, Duration::from_secs(8));
++    }
++
++    #[test]
++    fn a_cooldown_longer_than_the_interval_waits_the_cooldown_then_the_interval() {
++        let mut config = recovery_config();
++        config.black_hole_cooldown(Duration::from_secs(120));
++        let mut now = Instant::now();
++        let mut mtud = searched_path_with(now, config, 1_452);
++        verdict(&mut mtud, now, 1_000);
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(120));
++        for _ in 0..3 {
++            now = next_activation(&mtud);
++            drive_to_completion(&mut mtud, now, 1_250);
++            assert_eq!(next_activation(&mtud) - now, Duration::from_secs(60));
++        }
++        // A verdict soon after: the repeat cap is bounded by the interval.
++        verdict(&mut mtud, now, 5_000);
++        assert!(next_activation(&mtud) - now <= Duration::from_secs(120));
++    }
++
++    #[test]
++    fn a_verdict_long_after_the_last_recovery_starts_again_from_the_cooldown() {
++        let mut now = Instant::now();
++        let mut mtud = searched_path(now);
++        for round in 0..4u64 {
++            verdict(&mut mtud, now, 10_000 * (round + 1));
++            assert_eq!(next_activation(&mtud) - now, Duration::from_secs(2));
++            now = next_activation(&mtud);
++            drive_to_completion(&mut mtud, now, 1_452);
++            // One quiet interval after the recovery.
++            now += Duration::from_secs(60);
++        }
++    }
++
++    #[test]
++    fn searches_ended_by_ordinary_loss_alongside_the_probe_keep_the_backoff_until_one_is_clean() {
++        let mut now = Instant::now();
++        let mut mtud = searched_path(now);
++        verdict(&mut mtud, now, 1_000);
++        let mut gaps = Vec::new();
++        for _ in 0..3 {
++            now = next_activation(&mtud);
++            drive(&mut mtud, now, 1_250, true);
++            assert_eq!(mtud.current_mtu, 1_200, "a lossy search learns nothing");
++            gaps.push((next_activation(&mtud) - now).as_secs());
++        }
++        assert_eq!(gaps, [2, 4, 8]);
++        now = next_activation(&mtud);
++        drive(&mut mtud, now, 1_452, true);
++        assert_eq!(mtud.current_mtu, 1_452, "no probe lost, the path is back");
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(60));
++    }
++
+     #[test]
+     fn mtu_discovery_lost_four_packet_bursts_triggers_black_hole_detection_and_resets_timer() {
+         let mut mtud = default_mtud();
+diff --git a/quinn-proto/src/connection/paths.rs b/quinn-proto/src/connection/paths.rs
+index 37b3a136..6d47821f 100644
+--- a/quinn-proto/src/connection/paths.rs
++++ b/quinn-proto/src/connection/paths.rs
+@@ -492,6 +492,50 @@ impl InFlight {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::MtuDiscoveryConfig;
++
++    /// A path at 1300 whose MTU discovery has just declared a black hole
++    fn path_after_verdict(now: Instant) -> (PathData, TransportConfig) {
++        let mut mtud = MtuDiscoveryConfig::default();
++        mtud.black_hole_recovery(true);
++        let mut config = TransportConfig::default();
++        config.initial_mtu(1_300).mtu_discovery_config(Some(mtud));
++        let remote = "203.0.113.1:4433".parse().unwrap();
++        let mut path = PathData::new(remote, true, None, 0, now, &config);
++        for i in 0..4 {
++            path.mtud.on_non_probe_lost(1_000 + i * 2, 1_300);
++        }
++        assert!(path.mtud.black_hole_detected(now));
++        assert_eq!(path.mtud.recovering_to(), Some(1_300));
++        (path, config)
++    }
++
++    #[test]
++    fn a_nat_rebinding_keeps_the_black_hole_recovery() {
++        // `migrate` keeps the path state when only the port changed
++        let now = Instant::now();
++        let (path, _) = path_after_verdict(now);
++        let rebound = PathData::from_previous("203.0.113.1:5544".parse().unwrap(), &path, 1, now);
++        assert_eq!(rebound.mtud.recovering_to(), Some(1_300));
++    }
++
++    #[test]
++    fn a_new_peer_address_or_a_path_change_clears_the_black_hole_recovery() {
++        let now = Instant::now();
++        let (mut path, config) = path_after_verdict(now);
++        let moved = PathData::new(
++            "198.51.100.7:4433".parse().unwrap(),
++            true,
++            None,
++            1,
++            now,
++            &config,
++        );
++        assert_eq!(moved.mtud.recovering_to(), None);
++
++        path.reset(now, &config);
++        assert_eq!(path.mtud.recovering_to(), None);
++    }
+ 
+     #[test]
+     fn reset_refreshes_pacer_budget() {

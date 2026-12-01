@@ -354,6 +354,32 @@ old tags are unaffected; only `main` was rebuilt.
     reset; a same-address rebind keeps state) and `connection::rebind_tests`
     in `quinn` (the same-path rule).
 
+11. **Black-hole recovery** (`MtuDiscoveryConfig::black_hole_recovery`, off
+    by default, which keeps delta 9's behaviour): a black-hole verdict drops
+    the MTU to `min_mtu`, and upstream searches again once, after
+    `black_hole_cooldown`; a search that ends short of the old MTU (settled
+    low, or ended early by delta 9 because ordinary packets were lost with the
+    probe) then waits the full `interval`. A queue that drops large packets
+    during a transient squeeze produces exactly that verdict on a healthy
+    path, and the squeeze usually outlives a short cooldown, so the path sat
+    at the floor for a whole `interval` after a squeeze of a few seconds. With
+    the knob on, the MTU the path had before the verdict is remembered until a
+    search finds it again, within `minimum_change` (a search from the floor
+    walks a different binary search than the one that found it: 1420 against
+    1430 on a link carrying 1444). Until then each search that ends short
+    waits twice as long as the last, from `black_hole_cooldown` up to
+    `interval`; a search run at that cap that still ends short takes the
+    current MTU as the path's own, so a later verdict starts from the cooldown
+    again. A verdict within `interval` of a recovery continues the backoff
+    from where it stopped, capped at four cooldowns, so a flapping link or a
+    peer provoking verdicts on purpose spaces the searches out without holding
+    the path at the floor for an `interval` per verdict. The state follows
+    `PathData`: a NAT rebinding keeps it, a new peer address or a path change
+    clears it. Covered by `connection::mtud::tests` (the backoff, the
+    tolerance, the expiry, the repeat cap, saturation, a cooldown longer than
+    the interval, searches ended by ordinary loss, the default off) and
+    `connection::paths::tests` (rebinding keeps, new path clears).
+
 ## Patch files (portable form of the deltas)
 
 Each fork delta is also committed as an isolated patch at the repo root,
@@ -404,6 +430,10 @@ the primary upgrade path is now a plain `git rebase`.
 - `fork-datagram-reorder-bound.patch`: the reorder bound on that queue
   (delta 6, since fork.14) with its tests. Applies on top of
   `fork-datagram-fqcodel-bdp.patch`.
+- `fork-mtud-black-hole-recovery.patch`: delta 11, the recovery backoff in
+  `quinn-proto/src/connection/mtud.rs`, its knob in `config/transport.rs` and
+  the path-state tests in `connection/paths.rs`. Applies on top of
+  `fork-mtud-probe-loss.patch`.
 
 The `fork-` prefix marks deltas that stay fork-local per `UPSTREAM-PR.md`;
 the `upstream-` patches are intended for submission.

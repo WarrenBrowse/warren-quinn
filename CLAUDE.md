@@ -34,7 +34,8 @@ that diverges from upstream is a line someone re-resolves at the next re-sync.
   autosizing, the Apple fast datapath, the BBR repair fixes, the FQ-CoDel
   datagram send-queue AQM, the BDP-adaptive send buffer, the inner-ECN
   counters, the probe-loss discriminant, and the congestion restart on a
-  rebind to another local address), each also committed as an isolated patch
+  rebind to another local address; an eleventh, the black-hole recovery
+  backoff, waits for its bench gate), each also committed as an isolated patch
   at the repo root. Adding
   a delta needs a reason written down in that list.
 - **Since fork.8 the fork has a real git ancestry** on `upstream/0.11.x`
