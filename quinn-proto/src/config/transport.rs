@@ -814,6 +814,7 @@ pub struct MtuDiscoveryConfig {
     pub(crate) upper_bound: u16,
     pub(crate) minimum_change: u16,
     pub(crate) black_hole_cooldown: Duration,
+    pub(crate) black_hole_recovery: bool,
 }
 
 impl MtuDiscoveryConfig {
@@ -849,6 +850,23 @@ impl MtuDiscoveryConfig {
         self
     }
 
+    /// Whether, after a black hole was detected, MTU discovery searches again
+    /// on a backoff until it finds the MTU the path had before, instead of
+    /// waiting the full `interval` once a search ends short of it.
+    ///
+    /// The first search after a verdict runs `black_hole_cooldown` later, as
+    /// without this. While it, and every later one, ends more than
+    /// `minimum_change` below the previous MTU (settled low, or ended early
+    /// because ordinary packets were lost too), the next one waits twice as
+    /// long as the last, up to `interval`; a search at that cap that still
+    /// falls short takes the current MTU as the path's. A verdict within
+    /// `interval` of a recovery waits at most four cooldowns. Defaults to
+    /// false.
+    pub fn black_hole_recovery(&mut self, value: bool) -> &mut Self {
+        self.black_hole_recovery = value;
+        self
+    }
+
     /// Specifies the minimum MTU change to stop the MTU discovery phase.
     /// Defaults to 20.
     pub fn minimum_change(&mut self, value: u16) -> &mut Self {
@@ -864,6 +882,7 @@ impl Default for MtuDiscoveryConfig {
             upper_bound: 1452,
             black_hole_cooldown: Duration::from_secs(60),
             minimum_change: 20,
+            black_hole_recovery: false,
         }
     }
 }

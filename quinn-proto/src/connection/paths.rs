@@ -492,6 +492,50 @@ impl InFlight {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MtuDiscoveryConfig;
+
+    /// A path at 1300 whose MTU discovery has just declared a black hole
+    fn path_after_verdict(now: Instant) -> (PathData, TransportConfig) {
+        let mut mtud = MtuDiscoveryConfig::default();
+        mtud.black_hole_recovery(true);
+        let mut config = TransportConfig::default();
+        config.initial_mtu(1_300).mtu_discovery_config(Some(mtud));
+        let remote = "203.0.113.1:4433".parse().unwrap();
+        let mut path = PathData::new(remote, true, None, 0, now, &config);
+        for i in 0..4 {
+            path.mtud.on_non_probe_lost(1_000 + i * 2, 1_300);
+        }
+        assert!(path.mtud.black_hole_detected(now));
+        assert_eq!(path.mtud.recovering_to(), Some(1_300));
+        (path, config)
+    }
+
+    #[test]
+    fn a_nat_rebinding_keeps_the_black_hole_recovery() {
+        // `migrate` keeps the path state when only the port changed
+        let now = Instant::now();
+        let (path, _) = path_after_verdict(now);
+        let rebound = PathData::from_previous("203.0.113.1:5544".parse().unwrap(), &path, 1, now);
+        assert_eq!(rebound.mtud.recovering_to(), Some(1_300));
+    }
+
+    #[test]
+    fn a_new_peer_address_or_a_path_change_clears_the_black_hole_recovery() {
+        let now = Instant::now();
+        let (mut path, config) = path_after_verdict(now);
+        let moved = PathData::new(
+            "198.51.100.7:4433".parse().unwrap(),
+            true,
+            None,
+            1,
+            now,
+            &config,
+        );
+        assert_eq!(moved.mtud.recovering_to(), None);
+
+        path.reset(now, &config);
+        assert_eq!(path.mtud.recovering_to(), None);
+    }
 
     #[test]
     fn reset_refreshes_pacer_budget() {
