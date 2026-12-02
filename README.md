@@ -368,9 +368,11 @@ old tags are unaffected; only `main` was rebuilt.
     walks a different binary search than the one that found it: 1420 against
     1430 on a link carrying 1444). Until then each search that ends short
     waits twice as long as the last, from `black_hole_cooldown` up to
-    `interval`; a search run at that cap that still ends short takes the
+    `interval`; a search run at that cap that still settles low takes the
     current MTU as the path's own, so a later verdict starts from the cooldown
-    again. Every verdict waits `black_hole_cooldown`, and one that comes
+    again. A search ended by ordinary loss measured nothing: it never clears
+    the target, so minutes of loss on every size do not make the floor the
+    baseline. Every verdict waits `black_hole_cooldown`, and one that comes
     during a recovery keeps the backoff where it was: growing the wait on each
     verdict was tried and measured (in-process, a 1 s squeeze every 10 s) at
     the same verdict count and 71 % of the time at the floor against 20 %,
@@ -435,7 +437,7 @@ the primary upgrade path is now a plain `git rebase`.
 - `fork-mtud-black-hole-recovery.patch`: delta 11, the recovery backoff in
   `quinn-proto/src/connection/mtud.rs`, its knob in `config/transport.rs` and
   the path-state tests in `connection/paths.rs` (`git diff` from the fork.17
-  tag over `quinn-proto`, two commits). Applies on top of
+  tag over `quinn-proto`, three commits). Applies on top of
   `fork-mtud-probe-loss.patch`.
 
 The `fork-` prefix marks deltas that stay fork-local per `UPSTREAM-PR.md`;
