@@ -226,8 +226,10 @@ impl EnabledMtuDiscovery {
         now + wait
     }
 
-    /// When the next search starts, once the current one ended at `current_mtu`
-    fn next_activation(&mut self, now: Instant, current_mtu: u16) -> Instant {
+    /// When the next search starts, once the current one ended at
+    /// `current_mtu`, `settled` (the binary search converged) or not (ended
+    /// early by ordinary loss, having measured nothing)
+    fn next_activation(&mut self, now: Instant, current_mtu: u16, settled: bool) -> Instant {
         let Some(target) = self.recovering_to else {
             return now + self.config.interval;
         };
@@ -238,10 +240,11 @@ impl EnabledMtuDiscovery {
             self.recovering_to = None;
             return now + self.config.interval;
         }
-        if self.last_wait >= self.config.interval {
-            // Short of the target after a search run at the capped backoff: the
-            // path really carries less now. Take its MTU as the baseline, so a
-            // later verdict starts again from the cooldown.
+        if settled && self.last_wait >= self.config.interval {
+            // A search run at the capped backoff settled short of the target:
+            // the path really carries less now. Take its MTU as the baseline,
+            // so a later verdict starts again from the cooldown. A search ended
+            // by ordinary loss measured nothing and keeps the target.
             self.recovering_to = None;
             return now + self.config.interval;
         }
@@ -295,7 +298,7 @@ impl EnabledMtuDiscovery {
                 state.last_probed_mtu = probe_udp_payload_size;
                 return Some(probe_udp_payload_size);
             } else {
-                let next_mtud_activation = self.next_activation(now, current_mtu);
+                let next_mtud_activation = self.next_activation(now, current_mtu, true);
                 self.phase = Phase::Complete(next_mtud_activation);
                 return None;
             }
@@ -338,7 +341,7 @@ impl EnabledMtuDiscovery {
         // We might no longer be searching, e.g. if a black hole was detected
         if let Phase::Searching(state) = &mut self.phase {
             if path_lossy {
-                let next_mtud_activation = self.next_activation(now, current_mtu);
+                let next_mtud_activation = self.next_activation(now, current_mtu, false);
                 self.phase = Phase::Complete(next_mtud_activation);
                 return;
             }
@@ -1124,6 +1127,30 @@ mod tests {
             Duration::from_secs(60),
             "recovered after one cooldown"
         );
+    }
+
+    #[test]
+    fn a_capped_search_ended_by_ordinary_loss_measured_nothing_and_keeps_the_target() {
+        // Loss on every size for minutes: every search ends early on ordinary
+        // loss, the floor is not a measurement, and must not become the path's
+        // baseline once the backoff reaches the interval.
+        let mut now = Instant::now();
+        let mut mtud = searched_path(now);
+        verdict(&mut mtud, now, 1_000);
+        let mut gaps = Vec::new();
+        for _ in 0..9 {
+            now = next_activation(&mtud);
+            drive(&mut mtud, now, 1_250, true);
+            gaps.push((next_activation(&mtud) - now).as_secs());
+        }
+        assert_eq!(gaps, [2, 4, 8, 16, 32, 60, 60, 60, 60]);
+        assert_eq!(mtud.recovering_to(), Some(1_452), "nothing was measured");
+
+        // The loss stops: a clean search finds 1452 and ends the recovery.
+        now = next_activation(&mtud);
+        drive_to_completion(&mut mtud, now, 1_452);
+        assert_eq!(mtud.current_mtu, 1_452);
+        assert_eq!(mtud.recovering_to(), None);
     }
 
     #[test]
