@@ -1,5 +1,5 @@
 diff --git a/quinn-proto/src/config/transport.rs b/quinn-proto/src/config/transport.rs
-index c90801b0..746eda51 100644
+index c90801b0..f0c1de48 100644
 --- a/quinn-proto/src/config/transport.rs
 +++ b/quinn-proto/src/config/transport.rs
 @@ -814,6 +814,7 @@ pub struct MtuDiscoveryConfig {
@@ -23,9 +23,9 @@ index c90801b0..746eda51 100644
 +    /// `minimum_change` below the previous MTU (settled low, or ended early
 +    /// because ordinary packets were lost too), the next one waits twice as
 +    /// long as the last, up to `interval`; a search at that cap that still
-+    /// falls short takes the current MTU as the path's. A verdict within
-+    /// `interval` of a recovery waits at most four cooldowns. Defaults to
-+    /// false.
++    /// falls short takes the current MTU as the path's. Every verdict waits
++    /// `black_hole_cooldown`; a verdict during a recovery keeps the backoff
++    /// where it was. Defaults to false.
 +    pub fn black_hole_recovery(&mut self, value: bool) -> &mut Self {
 +        self.black_hole_recovery = value;
 +        self
@@ -43,7 +43,7 @@ index c90801b0..746eda51 100644
      }
  }
 diff --git a/quinn-proto/src/connection/mtud.rs b/quinn-proto/src/connection/mtud.rs
-index 54ef3dcb..ad38705a 100644
+index 54ef3dcb..4524095e 100644
 --- a/quinn-proto/src/connection/mtud.rs
 +++ b/quinn-proto/src/connection/mtud.rs
 @@ -1,4 +1,4 @@
@@ -87,7 +87,7 @@ index 54ef3dcb..ad38705a 100644
          }
  
          true
-@@ -179,6 +186,25 @@ struct EnabledMtuDiscovery {
+@@ -179,6 +186,23 @@ struct EnabledMtuDiscovery {
      phase: Phase,
      peer_max_udp_payload_size: u16,
      config: MtuDiscoveryConfig,
@@ -108,42 +108,27 @@ index 54ef3dcb..ad38705a 100644
 +    /// The wait that led to the search in progress, to tell a search run at
 +    /// the capped backoff
 +    last_wait: Duration,
-+    /// When a search last found [`Self::recovering_to`] again
-+    recovered_at: Option<Instant>,
  }
  
  impl EnabledMtuDiscovery {
-@@ -186,10 +212,59 @@ impl EnabledMtuDiscovery {
+@@ -186,10 +210,44 @@ impl EnabledMtuDiscovery {
          Self {
              phase: Phase::Initial,
              peer_max_udp_payload_size: MAX_UDP_PAYLOAD,
 +            recovery_backoff: config.black_hole_cooldown,
 +            last_wait: config.black_hole_cooldown,
 +            recovering_to: None,
-+            recovered_at: None,
              config,
          }
      }
  
-+    /// Waits the current backoff, at most `cap`, and doubles it within `cap`
-+    fn backoff_step(&mut self, now: Instant, cap: Duration) -> Instant {
++    /// Waits the current backoff and doubles it, both at most `interval`
++    fn backoff_step(&mut self, now: Instant) -> Instant {
++        let cap = self.config.interval;
 +        let wait = self.recovery_backoff.min(cap);
 +        self.recovery_backoff = self.recovery_backoff.saturating_mul(2).min(cap);
 +        self.last_wait = wait;
 +        now + wait
-+    }
-+
-+    /// The longest a verdict soon after a recovery holds the floor: four
-+    /// cooldowns. A verdict that follows a recovery is either a link that
-+    /// flaps or someone provoking it; a backoff up to the full `interval` would
-+    /// let a fraction of a second of dropping per `interval` keep the path at
-+    /// the floor, where four cooldowns make that cost a squeeze every few
-+    /// cooldowns, while still spacing out the queue drops of a flapping link.
-+    fn repeat_cap(&self) -> Duration {
-+        self.config
-+            .black_hole_cooldown
-+            .saturating_mul(4)
-+            .min(self.config.interval)
 +    }
 +
 +    /// When the next search starts, once the current one ended at `current_mtu`
@@ -156,7 +141,6 @@ index 54ef3dcb..ad38705a 100644
 +        // `minimum_change` of it.
 +        if current_mtu.saturating_add(self.config.minimum_change) > target {
 +            self.recovering_to = None;
-+            self.recovered_at = Some(now);
 +            return now + self.config.interval;
 +        }
 +        if self.last_wait >= self.config.interval {
@@ -166,14 +150,13 @@ index 54ef3dcb..ad38705a 100644
 +            self.recovering_to = None;
 +            return now + self.config.interval;
 +        }
-+        let cap = self.config.interval;
-+        self.backoff_step(now, cap)
++        self.backoff_step(now)
 +    }
 +
      /// Returns the amount of bytes that should be sent as an MTU probe, if any
      fn poll_transmit(&mut self, now: Instant, current_mtu: u16, next_pn: u64) -> Option<u16> {
          if let Phase::Initial = &self.phase {
-@@ -237,7 +312,7 @@ impl EnabledMtuDiscovery {
+@@ -237,7 +295,7 @@ impl EnabledMtuDiscovery {
                  state.last_probed_mtu = probe_udp_payload_size;
                  return Some(probe_udp_payload_size);
              } else {
@@ -182,7 +165,7 @@ index 54ef3dcb..ad38705a 100644
                  self.phase = Phase::Complete(next_mtud_activation);
                  return None;
              }
-@@ -276,11 +351,12 @@ impl EnabledMtuDiscovery {
+@@ -276,11 +334,12 @@ impl EnabledMtuDiscovery {
      /// be retried at the next activation. Ending it rather than re-probing is
      /// the point: on a link that stays congested, retrying inside the round is
      /// the probe storm this avoids.
@@ -197,39 +180,33 @@ index 54ef3dcb..ad38705a 100644
                  return;
              }
              state.in_flight_probe = None;
-@@ -289,9 +365,29 @@ impl EnabledMtuDiscovery {
+@@ -289,8 +348,24 @@ impl EnabledMtuDiscovery {
      }
  
      /// Called when a black hole is detected
 -    fn on_black_hole_detected(&mut self, now: Instant) {
 +    fn on_black_hole_detected(&mut self, now: Instant, previous_mtu: u16) {
          // Stop searching, if applicable, and reset the timer
--        let next_mtud_activation = now + self.config.black_hole_cooldown;
 +        if !self.config.black_hole_recovery {
 +            self.phase = Phase::Complete(now + self.config.black_hole_cooldown);
 +            return;
 +        }
-+        let repeat = self.recovering_to.is_some()
-+            || self
-+                .recovered_at
-+                .is_some_and(|at| now.saturating_duration_since(at) < self.config.interval);
-+        self.recovering_to = Some(
-+            self.recovering_to
-+                .map_or(previous_mtu, |t| t.max(previous_mtu)),
-+        );
-+        let next_mtud_activation = if repeat {
-+            // Verdicts in a row space their searches out, within the repeat cap.
-+            let cap = self.repeat_cap();
-+            self.backoff_step(now, cap)
-+        } else {
-+            self.recovery_backoff = self.config.black_hole_cooldown;
-+            self.last_wait = self.config.black_hole_cooldown;
-+            now + self.config.black_hole_cooldown
-+        };
++        // Every verdict waits the cooldown. Growing the wait on each verdict
++        // saves none of them (each is the loss that declared it) and holds a
++        // path whose squeeze comes and goes at the floor longer; only searches
++        // that end short grow the backoff.
++        match self.recovering_to {
++            Some(target) => self.recovering_to = Some(target.max(previous_mtu)),
++            None => {
++                self.recovering_to = Some(previous_mtu);
++                self.recovery_backoff = self.config.black_hole_cooldown;
++            }
++        }
++        self.last_wait = self.config.black_hole_cooldown;
+         let next_mtud_activation = now + self.config.black_hole_cooldown;
          self.phase = Phase::Complete(next_mtud_activation);
      }
- }
-@@ -574,6 +670,17 @@ mod tests {
+@@ -574,6 +649,17 @@ mod tests {
          mtud: &mut MtuDiscovery,
          now: Instant,
          link_payload_size_limit: u16,
@@ -247,7 +224,7 @@ index 54ef3dcb..ad38705a 100644
      ) -> Vec<u16> {
          let mut probed_sizes = Vec::new();
          for probe_pn in 1..100 {
-@@ -591,7 +698,7 @@ mod tests {
+@@ -591,7 +677,7 @@ mod tests {
              if probe_size <= link_payload_size_limit {
                  mtud.on_acked(SpaceId::Data, probe_pn, probe_size);
              } else {
@@ -256,7 +233,7 @@ index 54ef3dcb..ad38705a 100644
              }
          }
          probed_sizes
-@@ -790,6 +897,291 @@ mod tests {
+@@ -790,6 +876,319 @@ mod tests {
          }
      }
  
@@ -388,23 +365,54 @@ index 54ef3dcb..ad38705a 100644
 +    }
 +
 +    #[test]
-+    fn verdicts_in_a_row_keep_spacing_their_searches_out() {
++    fn a_verdict_soon_after_a_recovery_waits_only_the_cooldown() {
++        // A squeeze that comes and goes: each verdict is followed by a search
++        // that finds the full MTU again. Growing the wait on each verdict does
++        // not save a single verdict (each one is the loss that declared it)
++        // and holds the path at the floor longer, so every verdict waits the
++        // cooldown.
++        let mut now = Instant::now();
++        let mut mtud = searched_path(now);
++        for round in 0..5u64 {
++            verdict(&mut mtud, now, 10_000 * (round + 1));
++            assert_eq!(
++                next_activation(&mtud) - now,
++                Duration::from_secs(2),
++                "round {round}"
++            );
++            now = next_activation(&mtud);
++            drive_to_completion(&mut mtud, now, 1_452);
++            assert_eq!(mtud.current_mtu, 1_452);
++        }
++    }
++
++    #[test]
++    fn a_verdict_during_a_recovery_waits_the_cooldown_and_keeps_the_backoff() {
 +        let mut now = Instant::now();
 +        let mut mtud = searched_path(now);
 +        verdict(&mut mtud, now, 1_000);
-+        // A verdict soon after a recovery waits at most four cooldowns: 8 s.
-+        for (round, expected) in [2u64, 4, 8, 8, 8].into_iter().enumerate() {
++        let mut gaps = Vec::new();
++        for _ in 0..2 {
 +            now = next_activation(&mtud);
-+            // The search finds the full MTU again, and a verdict follows at
-+            // once: a squeeze that comes and goes.
-+            drive_to_completion(&mut mtud, now, 1_452);
-+            verdict(&mut mtud, now, 10_000 * (round as u64 + 1));
-+            assert_eq!(
-+                (next_activation(&mtud) - now).as_secs(),
-+                expected,
-+                "round {round}"
-+            );
++            drive_to_completion(&mut mtud, now, 1_300);
++            gaps.push((next_activation(&mtud) - now).as_secs());
 +        }
++        assert_eq!(gaps, [2, 4]);
++        // The squeeze tightens: a verdict on the 1300 the searches found.
++        verdict(&mut mtud, now, 5_000);
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(2));
++        now = next_activation(&mtud);
++        drive_to_completion(&mut mtud, now, 1_300);
++        assert_eq!(
++            next_activation(&mtud) - now,
++            Duration::from_secs(8),
++            "the backoff goes on where it was"
++        );
++        assert_eq!(
++            mtud.recovering_to(),
++            Some(1_452),
++            "the target is the larger MTU"
++        );
 +    }
 +
 +    #[test]
@@ -482,15 +490,12 @@ index 54ef3dcb..ad38705a 100644
 +    #[test]
 +    fn the_backoff_saturates_instead_of_overflowing() {
 +        let mut config = recovery_config();
-+        config.interval(Duration::MAX);
++        config.interval(Duration::from_secs(8));
 +        let mut mtud = MtuDiscovery::new(1_280, 1_200, None, config);
 +        let state = mtud.state.as_mut().unwrap();
 +        state.recovery_backoff = Duration::MAX;
 +        let now = Instant::now();
-+        assert_eq!(
-+            state.backoff_step(now, Duration::from_secs(8)),
-+            now + Duration::from_secs(8)
-+        );
++        assert_eq!(state.backoff_step(now), now + Duration::from_secs(8));
 +        assert_eq!(state.recovery_backoff, Duration::from_secs(8));
 +    }
 +
@@ -507,9 +512,9 @@ index 54ef3dcb..ad38705a 100644
 +            drive_to_completion(&mut mtud, now, 1_250);
 +            assert_eq!(next_activation(&mtud) - now, Duration::from_secs(60));
 +        }
-+        // A verdict soon after: the repeat cap is bounded by the interval.
++        // A later verdict waits the cooldown again.
 +        verdict(&mut mtud, now, 5_000);
-+        assert!(next_activation(&mtud) - now <= Duration::from_secs(120));
++        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(120));
 +    }
 +
 +    #[test]

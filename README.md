@@ -370,13 +370,15 @@ old tags are unaffected; only `main` was rebuilt.
     waits twice as long as the last, from `black_hole_cooldown` up to
     `interval`; a search run at that cap that still ends short takes the
     current MTU as the path's own, so a later verdict starts from the cooldown
-    again. A verdict within `interval` of a recovery continues the backoff
-    from where it stopped, capped at four cooldowns, so a flapping link or a
-    peer provoking verdicts on purpose spaces the searches out without holding
-    the path at the floor for an `interval` per verdict. The state follows
+    again. Every verdict waits `black_hole_cooldown`, and one that comes
+    during a recovery keeps the backoff where it was: growing the wait on each
+    verdict was tried and measured (in-process, a 1 s squeeze every 10 s) at
+    the same verdict count and 71 % of the time at the floor against 20 %,
+    because each verdict is the loss that declared it and a longer wait saves
+    none. The state follows
     `PathData`: a NAT rebinding keeps it, a new peer address or a path change
     clears it. Covered by `connection::mtud::tests` (the backoff, the
-    tolerance, the expiry, the repeat cap, saturation, a cooldown longer than
+    tolerance, the expiry, verdicts in a row, saturation, a cooldown longer than
     the interval, searches ended by ordinary loss, the default off) and
     `connection::paths::tests` (rebinding keeps, new path clears).
 
@@ -432,7 +434,8 @@ the primary upgrade path is now a plain `git rebase`.
   `fork-datagram-fqcodel-bdp.patch`.
 - `fork-mtud-black-hole-recovery.patch`: delta 11, the recovery backoff in
   `quinn-proto/src/connection/mtud.rs`, its knob in `config/transport.rs` and
-  the path-state tests in `connection/paths.rs`. Applies on top of
+  the path-state tests in `connection/paths.rs` (`git diff` from the fork.17
+  tag over `quinn-proto`, two commits). Applies on top of
   `fork-mtud-probe-loss.patch`.
 
 The `fork-` prefix marks deltas that stay fork-local per `UPSTREAM-PR.md`;
