@@ -203,8 +203,6 @@ struct EnabledMtuDiscovery {
     /// The wait that led to the search in progress, to tell a search run at
     /// the capped backoff
     last_wait: Duration,
-    /// When a search last found [`Self::recovering_to`] again
-    recovered_at: Option<Instant>,
 }
 
 impl EnabledMtuDiscovery {
@@ -215,30 +213,17 @@ impl EnabledMtuDiscovery {
             recovery_backoff: config.black_hole_cooldown,
             last_wait: config.black_hole_cooldown,
             recovering_to: None,
-            recovered_at: None,
             config,
         }
     }
 
-    /// Waits the current backoff, at most `cap`, and doubles it within `cap`
-    fn backoff_step(&mut self, now: Instant, cap: Duration) -> Instant {
+    /// Waits the current backoff and doubles it, both at most `interval`
+    fn backoff_step(&mut self, now: Instant) -> Instant {
+        let cap = self.config.interval;
         let wait = self.recovery_backoff.min(cap);
         self.recovery_backoff = self.recovery_backoff.saturating_mul(2).min(cap);
         self.last_wait = wait;
         now + wait
-    }
-
-    /// The longest a verdict soon after a recovery holds the floor: four
-    /// cooldowns. A verdict that follows a recovery is either a link that
-    /// flaps or someone provoking it; a backoff up to the full `interval` would
-    /// let a fraction of a second of dropping per `interval` keep the path at
-    /// the floor, where four cooldowns make that cost a squeeze every few
-    /// cooldowns, while still spacing out the queue drops of a flapping link.
-    fn repeat_cap(&self) -> Duration {
-        self.config
-            .black_hole_cooldown
-            .saturating_mul(4)
-            .min(self.config.interval)
     }
 
     /// When the next search starts, once the current one ended at `current_mtu`
@@ -251,7 +236,6 @@ impl EnabledMtuDiscovery {
         // `minimum_change` of it.
         if current_mtu.saturating_add(self.config.minimum_change) > target {
             self.recovering_to = None;
-            self.recovered_at = Some(now);
             return now + self.config.interval;
         }
         if self.last_wait >= self.config.interval {
@@ -261,8 +245,7 @@ impl EnabledMtuDiscovery {
             self.recovering_to = None;
             return now + self.config.interval;
         }
-        let cap = self.config.interval;
-        self.backoff_step(now, cap)
+        self.backoff_step(now)
     }
 
     /// Returns the amount of bytes that should be sent as an MTU probe, if any
@@ -371,23 +354,19 @@ impl EnabledMtuDiscovery {
             self.phase = Phase::Complete(now + self.config.black_hole_cooldown);
             return;
         }
-        let repeat = self.recovering_to.is_some()
-            || self
-                .recovered_at
-                .is_some_and(|at| now.saturating_duration_since(at) < self.config.interval);
-        self.recovering_to = Some(
-            self.recovering_to
-                .map_or(previous_mtu, |t| t.max(previous_mtu)),
-        );
-        let next_mtud_activation = if repeat {
-            // Verdicts in a row space their searches out, within the repeat cap.
-            let cap = self.repeat_cap();
-            self.backoff_step(now, cap)
-        } else {
-            self.recovery_backoff = self.config.black_hole_cooldown;
-            self.last_wait = self.config.black_hole_cooldown;
-            now + self.config.black_hole_cooldown
-        };
+        // Every verdict waits the cooldown. Growing the wait on each verdict
+        // saves none of them (each is the loss that declared it) and holds a
+        // path whose squeeze comes and goes at the floor longer; only searches
+        // that end short grow the backoff.
+        match self.recovering_to {
+            Some(target) => self.recovering_to = Some(target.max(previous_mtu)),
+            None => {
+                self.recovering_to = Some(previous_mtu);
+                self.recovery_backoff = self.config.black_hole_cooldown;
+            }
+        }
+        self.last_wait = self.config.black_hole_cooldown;
+        let next_mtud_activation = now + self.config.black_hole_cooldown;
         self.phase = Phase::Complete(next_mtud_activation);
     }
 }
@@ -1025,23 +1004,54 @@ mod tests {
     }
 
     #[test]
-    fn verdicts_in_a_row_keep_spacing_their_searches_out() {
+    fn a_verdict_soon_after_a_recovery_waits_only_the_cooldown() {
+        // A squeeze that comes and goes: each verdict is followed by a search
+        // that finds the full MTU again. Growing the wait on each verdict does
+        // not save a single verdict (each one is the loss that declared it)
+        // and holds the path at the floor longer, so every verdict waits the
+        // cooldown.
+        let mut now = Instant::now();
+        let mut mtud = searched_path(now);
+        for round in 0..5u64 {
+            verdict(&mut mtud, now, 10_000 * (round + 1));
+            assert_eq!(
+                next_activation(&mtud) - now,
+                Duration::from_secs(2),
+                "round {round}"
+            );
+            now = next_activation(&mtud);
+            drive_to_completion(&mut mtud, now, 1_452);
+            assert_eq!(mtud.current_mtu, 1_452);
+        }
+    }
+
+    #[test]
+    fn a_verdict_during_a_recovery_waits_the_cooldown_and_keeps_the_backoff() {
         let mut now = Instant::now();
         let mut mtud = searched_path(now);
         verdict(&mut mtud, now, 1_000);
-        // A verdict soon after a recovery waits at most four cooldowns: 8 s.
-        for (round, expected) in [2u64, 4, 8, 8, 8].into_iter().enumerate() {
+        let mut gaps = Vec::new();
+        for _ in 0..2 {
             now = next_activation(&mtud);
-            // The search finds the full MTU again, and a verdict follows at
-            // once: a squeeze that comes and goes.
-            drive_to_completion(&mut mtud, now, 1_452);
-            verdict(&mut mtud, now, 10_000 * (round as u64 + 1));
-            assert_eq!(
-                (next_activation(&mtud) - now).as_secs(),
-                expected,
-                "round {round}"
-            );
+            drive_to_completion(&mut mtud, now, 1_300);
+            gaps.push((next_activation(&mtud) - now).as_secs());
         }
+        assert_eq!(gaps, [2, 4]);
+        // The squeeze tightens: a verdict on the 1300 the searches found.
+        verdict(&mut mtud, now, 5_000);
+        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(2));
+        now = next_activation(&mtud);
+        drive_to_completion(&mut mtud, now, 1_300);
+        assert_eq!(
+            next_activation(&mtud) - now,
+            Duration::from_secs(8),
+            "the backoff goes on where it was"
+        );
+        assert_eq!(
+            mtud.recovering_to(),
+            Some(1_452),
+            "the target is the larger MTU"
+        );
     }
 
     #[test]
@@ -1119,15 +1129,12 @@ mod tests {
     #[test]
     fn the_backoff_saturates_instead_of_overflowing() {
         let mut config = recovery_config();
-        config.interval(Duration::MAX);
+        config.interval(Duration::from_secs(8));
         let mut mtud = MtuDiscovery::new(1_280, 1_200, None, config);
         let state = mtud.state.as_mut().unwrap();
         state.recovery_backoff = Duration::MAX;
         let now = Instant::now();
-        assert_eq!(
-            state.backoff_step(now, Duration::from_secs(8)),
-            now + Duration::from_secs(8)
-        );
+        assert_eq!(state.backoff_step(now), now + Duration::from_secs(8));
         assert_eq!(state.recovery_backoff, Duration::from_secs(8));
     }
 
@@ -1144,9 +1151,9 @@ mod tests {
             drive_to_completion(&mut mtud, now, 1_250);
             assert_eq!(next_activation(&mtud) - now, Duration::from_secs(60));
         }
-        // A verdict soon after: the repeat cap is bounded by the interval.
+        // A later verdict waits the cooldown again.
         verdict(&mut mtud, now, 5_000);
-        assert!(next_activation(&mtud) - now <= Duration::from_secs(120));
+        assert_eq!(next_activation(&mtud) - now, Duration::from_secs(120));
     }
 
     #[test]
