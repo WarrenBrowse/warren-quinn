@@ -17,12 +17,12 @@ The lib names are unchanged, so consumers depend with a package rename and keep
 `use quinn` untouched:
 
 ```toml
-quinn = { git = "https://github.com/WarrenBrowse/warren-quinn", tag = "v0.11.19-fork.17", package = "warren-quinn" }
+quinn = { git = "https://github.com/WarrenBrowse/warren-quinn", tag = "v0.11.19-fork.18", package = "warren-quinn" }
 ```
 
 The fork level `N` in `-fork.<N>` is repo-wide: all three crates bump it in
-lockstep (quinn `0.11.12-fork.17`, quinn-proto `0.11.19-fork.17`, quinn-udp
-`0.6.1-fork.17`).
+lockstep (quinn `0.11.12-fork.18`, quinn-proto `0.11.19-fork.18`, quinn-udp
+`0.6.1-fork.18`).
 
 `v0.11.16-fork.8` was cut only after a Hetzner A/B bench cleared the behaviour
 changes folded in from upstream 0.11.15/0.11.16, chiefly the **BBR RNG switch
@@ -43,6 +43,20 @@ below). It was cut without the A/B bench because the changed function,
 `recv_single`, is not on the benched datapath: the Linux exits and clients
 receive through `recvmmsg`, and Apple hosts through `recvmsg_x` whenever the
 fast datapath resolves.
+
+`v0.11.19-fork.18` adds delta 11 (the black-hole recovery backoff, below) and
+one upstream backport to `quinn` (below). Delta 11 changes behaviour only
+after a black-hole verdict and only with its knob on, so its gate was the
+recovery it exists for plus a no-regression check, both on one Hetzner lane
+with the arms interleaved (warren-core `bench/results`, the third
+iroh-over-Warren bench, 2026-12-05). After a 5 s squeeze of large packets on
+one leg, the leg was back at its MTU 3.4 to 3.9 s after the squeeze against
+57.3 to 57.6 s on fork.17 (n = 5 each); after 30 s, 3.0 to 3.3 s against 32.3
+to 32.6 s; with eight bonded legs all convicted, 2.4 to 7.6 s against 48.7 to
+54.6 s (n = 3). With no impairment neither arm declared a verdict (n = 5), and
+doc 22's throughput suite stayed within noise: tunnel TCP up 570 against
+583.5 Mbit/s, down 939 against 927.5 (medians of four interleaved blocks, the
+out-of-tunnel control steady at 16.4 to 17.0 Gbit/s).
 
 ## Upstream base (true git ancestry)
 
@@ -132,6 +146,20 @@ History note: up to the `v0.11.15-fork.*` tags the repo was an orphan tree
 with no upstream ancestry. That history stays reachable through the released
 tags (and the `archive/orphan-history-fork.7` branch), so consumers pinning
 old tags are unaffected; only `main` was rebuilt.
+
+### Upstream backports on quinn ahead of a 0.11.x release
+
+- **`c2a47f6d`** (upstream `0.11.x`, 2026-10-23, in no release yet):
+  `AsyncUdpSocket::poll_recv` looped on any receive error other than
+  `WouldBlock`, and since tokio clears readiness only for `WouldBlock` the
+  loop never yielded (seen upstream as a pegged core on iOS after the bound
+  interface went away). The error now reaches the endpoint driver, which
+  ignores `ConnectionReset` and ends on anything else. Fork.18 ships it with
+  a test, `quinn/tests/recv_error.rs`, that runs off Linux only: on Linux a
+  pending socket error never woke tokio's reader in the measurement, so there
+  the change is inert. A forged ICMP port-unreachable flood at a live tunnel's
+  exit and client sockets left both processes, their CPU and the upload
+  unchanged in both arms of the bench.
 
 ## Deltas vs upstream
 

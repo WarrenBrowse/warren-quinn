@@ -55,7 +55,7 @@ jobs:
           set -euo pipefail
           missing=0
           for sym in initial_datagram_min_size initial_crypto_first_fragment_size \
-                     MAX_TRANSMIT_DATAGRAMS MAX_TRANSMIT_SEGMENTS; do
+                     MAX_TRANSMIT_DATAGRAMS MAX_TRANSMIT_SEGMENTS black_hole_recovery; do
             if ! grep -rq "$sym" quinn/src quinn-proto/src quinn-udp/src; then
               echo "::error::fork symbol '$sym' vanished from the tree"
               missing=1
