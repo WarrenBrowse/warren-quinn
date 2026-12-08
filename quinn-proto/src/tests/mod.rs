@@ -908,6 +908,33 @@ fn alpn_success() {
 }
 
 #[test]
+fn handshake_data_reports_the_negotiated_key_exchange_group() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+
+    let group = |session: &dyn crate::crypto::Session| {
+        session
+            .handshake_data()
+            .unwrap()
+            .downcast::<crate::crypto::rustls::HandshakeData>()
+            .unwrap()
+            .negotiated_key_exchange_group
+    };
+    // Both test configs take the provider's default group list, so the client's key share
+    // is for its first group and the server accepts it without a retry.
+    let first = crate::crypto::rustls::configured_provider().kx_groups[0].name();
+    assert_eq!(
+        group(pair.client_conn_mut(client_ch).crypto_session()),
+        Some(first)
+    );
+    assert_eq!(
+        group(pair.server_conn_mut(server_ch).crypto_session()),
+        Some(first)
+    );
+}
+
+#[test]
 fn server_alpn_unset() {
     let _guard = subscribe();
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config());
