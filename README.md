@@ -17,12 +17,12 @@ The lib names are unchanged, so consumers depend with a package rename and keep
 `use quinn` untouched:
 
 ```toml
-quinn = { git = "https://github.com/WarrenBrowse/warren-quinn", tag = "v0.11.19-fork.18", package = "warren-quinn" }
+quinn = { git = "https://github.com/WarrenBrowse/warren-quinn", tag = "v0.11.19-fork.19", package = "warren-quinn" }
 ```
 
 The fork level `N` in `-fork.<N>` is repo-wide: all three crates bump it in
-lockstep (quinn `0.11.12-fork.18`, quinn-proto `0.11.19-fork.18`, quinn-udp
-`0.6.1-fork.18`).
+lockstep (quinn `0.11.12-fork.19`, quinn-proto `0.11.19-fork.19`, quinn-udp
+`0.6.1-fork.19`).
 
 `v0.11.16-fork.8` was cut only after a Hetzner A/B bench cleared the behaviour
 changes folded in from upstream 0.11.15/0.11.16, chiefly the **BBR RNG switch
@@ -57,6 +57,12 @@ to 32.6 s; with eight bonded legs all convicted, 2.4 to 7.6 s against 48.7 to
 doc 22's throughput suite stayed within noise: tunnel TCP up 570 against
 583.5 Mbit/s, down 939 against 927.5 (medians of four interleaved blocks, the
 out-of-tunnel control steady at 16.4 to 17.0 Gbit/s).
+
+`v0.11.19-fork.19` adds delta 12 (below), the negotiated key-exchange group
+readable on `HandshakeData` in every build, and nothing else. It was cut
+without the A/B bench because it changes no behaviour: the field is filled
+only when a caller asks for the handshake data, from a value rustls already
+holds.
 
 ## Upstream base (true git ancestry)
 
