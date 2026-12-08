@@ -1,0 +1,95 @@
+diff --git a/quinn-proto/src/crypto/rustls.rs b/quinn-proto/src/crypto/rustls.rs
+index b45ad3e8..cd47fb87 100644
+--- a/quinn-proto/src/crypto/rustls.rs
++++ b/quinn-proto/src/crypto/rustls.rs
+@@ -6,10 +6,8 @@ use bytes::BytesMut;
+ #[cfg(feature = "ring")]
+ use ring::aead;
+ pub use rustls::Error;
+-#[cfg(feature = "__rustls-post-quantum-test")]
+-use rustls::NamedGroup;
+ use rustls::{
+-    self, CipherSuite,
++    self, CipherSuite, NamedGroup,
+     client::danger::ServerCertVerifier,
+     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+     quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
+@@ -67,12 +65,10 @@ impl crypto::Session for TlsSession {
+                 Connection::Client(_) => None,
+                 Connection::Server(ref session) => session.server_name().map(|x| x.into()),
+             },
+-            #[cfg(feature = "__rustls-post-quantum-test")]
+             negotiated_key_exchange_group: self
+                 .inner
+                 .negotiated_key_exchange_group()
+-                .expect("key exchange group is negotiated")
+-                .name(),
++                .map(|group| group.name()),
+         }))
+     }
+ 
+@@ -266,8 +262,11 @@ pub struct HandshakeData {
+     /// Always `None` for outgoing connections
+     pub server_name: Option<String>,
+     /// The key exchange group negotiated with the peer
+-    #[cfg(feature = "__rustls-post-quantum-test")]
+-    pub negotiated_key_exchange_group: NamedGroup,
++    ///
++    /// `None` until rustls has completed the key exchange: a server can report its handshake
++    /// data from the `ClientHello` alone, before a `HelloRetryRequest` round trip has settled
++    /// the group. Read it once the connection is established.
++    pub negotiated_key_exchange_group: Option<NamedGroup>,
+ }
+ 
+ /// A QUIC-compatible TLS client configuration
+diff --git a/quinn-proto/src/tests/mod.rs b/quinn-proto/src/tests/mod.rs
+index a3dfea15..cc7b3798 100644
+--- a/quinn-proto/src/tests/mod.rs
++++ b/quinn-proto/src/tests/mod.rs
+@@ -907,6 +907,33 @@ fn alpn_success() {
+     assert_eq!(hd.protocol.unwrap(), &b"bar"[..]);
+ }
+ 
++#[test]
++fn handshake_data_reports_the_negotiated_key_exchange_group() {
++    let _guard = subscribe();
++    let mut pair = Pair::default();
++    let (client_ch, server_ch) = pair.connect();
++
++    let group = |session: &dyn crate::crypto::Session| {
++        session
++            .handshake_data()
++            .unwrap()
++            .downcast::<crate::crypto::rustls::HandshakeData>()
++            .unwrap()
++            .negotiated_key_exchange_group
++    };
++    // Both test configs take the provider's default group list, so the client's key share
++    // is for its first group and the server accepts it without a retry.
++    let first = crate::crypto::rustls::configured_provider().kx_groups[0].name();
++    assert_eq!(
++        group(pair.client_conn_mut(client_ch).crypto_session()),
++        Some(first)
++    );
++    assert_eq!(
++        group(pair.server_conn_mut(server_ch).crypto_session()),
++        Some(first)
++    );
++}
++
+ #[test]
+ fn server_alpn_unset() {
+     let _guard = subscribe();
+diff --git a/quinn/tests/post_quantum.rs b/quinn/tests/post_quantum.rs
+index 8983794b..de00abfc 100644
+--- a/quinn/tests/post_quantum.rs
++++ b/quinn/tests/post_quantum.rs
+@@ -51,7 +51,7 @@ async fn check_post_quantum_key_exchange(min_mtu: u16) {
+                 .downcast::<HandshakeData>()
+                 .unwrap()
+                 .negotiated_key_exchange_group,
+-            NamedGroup::X25519MLKEM768
++            Some(NamedGroup::X25519MLKEM768)
+         )
+     });
+ 

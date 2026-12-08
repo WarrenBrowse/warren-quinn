@@ -29,12 +29,13 @@ that diverges from upstream is a line someone re-resolves at the next re-sync.
 - **Nothing Warren-specific lands here.** No product policy, no Warren naming, no
   control-plane concept. If a change can live in `warrenguard`, it lives there.
 - **The delta is deliberately small and enumerable**: the authoritative
-  per-delta list is README.md section "Deltas vs upstream" (11 deltas as of
-  fork.18: the Initial-fragmentation knobs, GSO transmit sizing, socket-buffer
+  per-delta list is README.md section "Deltas vs upstream" (12 deltas as of
+  fork.19: the Initial-fragmentation knobs, GSO transmit sizing, socket-buffer
   autosizing, the Apple fast datapath, the BBR repair fixes, the FQ-CoDel
   datagram send-queue AQM, the BDP-adaptive send buffer, the inner-ECN
   counters, the probe-loss discriminant, the congestion restart on a rebind to
-  another local address, and the black-hole recovery backoff), each also
+  another local address, the black-hole recovery backoff, and the negotiated
+  key-exchange group readable in every build), each also
   committed as an isolated patch at the repo root. Adding
   a delta needs a reason written down in that list.
 - **Since fork.8 the fork has a real git ancestry** on `upstream/0.11.x`

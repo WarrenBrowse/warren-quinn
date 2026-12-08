@@ -411,6 +411,23 @@ old tags are unaffected; only `main` was rebuilt.
     tolerance, the expiry, verdicts in a row, saturation, a cooldown longer than
     the interval, searches ended by ordinary loss, the default off) and
     `connection::paths::tests` (rebinding keeps, new path clears).
+12. **The negotiated key-exchange group is readable in every build**
+    (`crypto::rustls::HandshakeData::negotiated_key_exchange_group`, an
+    `Option<NamedGroup>`). Upstream declares the field only under its internal
+    `__rustls-post-quantum-test` feature, which also switches the provider to
+    aws-lc-rs, and fills it with an `expect` that would panic on a server whose
+    handshake data is read between a `ClientHello` and the end of a
+    `HelloRetryRequest` round trip. A client that requires a post-quantum
+    hybrid key exchange must read the group its connection settled on, and a
+    ring build has no other way to reach it, so the field is declared
+    unconditionally and is `None` until rustls reports the key exchange
+    complete. Pure exposure: nothing on the handshake or datapath changes, the
+    value is computed only when the caller asks for the handshake data, so no
+    bench gate applies. Covered by
+    `tests::handshake_data_reports_the_negotiated_key_exchange_group` (both
+    sides report the client's first group) and upstream's
+    `quinn/tests/post_quantum.rs`, adapted to the `Option`. Same change worth
+    proposing upstream; not proposed yet.
 
 ## Patch files (portable form of the deltas)
 
@@ -467,6 +484,11 @@ the primary upgrade path is now a plain `git rebase`.
   the path-state tests in `connection/paths.rs` (`git diff` from the fork.17
   tag over `quinn-proto`, three commits). Applies on top of
   `fork-mtud-probe-loss.patch`.
+- `fork-handshake-kx-group.patch`: delta 12, the unconditional
+  `negotiated_key_exchange_group` field in `quinn-proto/src/crypto/rustls.rs`,
+  its test in `quinn-proto/src/tests/mod.rs` and the upstream post-quantum
+  test adapted to the `Option`. Applies on upstream `0.11.x` commit
+  `8192ed39`.
 
 The `fork-` prefix marks deltas that stay fork-local per `UPSTREAM-PR.md`;
 the `upstream-` patches are intended for submission.
